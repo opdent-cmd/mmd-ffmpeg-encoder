@@ -1,4 +1,5 @@
 #include "ffmpeg_encoder.h"
+#include "output_args.h"
 #include "rate_control.h"
 
 #include <algorithm>
@@ -20,6 +21,15 @@ namespace {
     {
         const DWORD attr = GetFileAttributesW(path.c_str());
         return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    // Short, greppable tag for a media subtype (MEDIASUBTYPE_* all share the
+    // same trailing GUID bytes, so Data1 identifies them).
+    std::wstring SubtypeTag(const GUID& subtype)
+    {
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L"%08X", subtype.Data1);
+        return buf;
     }
 
     std::wstring ModuleDirectory(HMODULE module)
@@ -77,15 +87,6 @@ namespace {
             }
         }
         return true;
-    }
-
-    // Returns true when the output has to be produced with the tee muxer, i.e.
-    // one encode feeds both the final container and the MMD-side AVI stream.
-    bool UsesTeeMuxer(const std::wstring& extraPath,
-                      const std::wstring& containerFormat,
-                      const std::wstring& outMux)
-    {
-        return !extraPath.empty() && containerFormat == outMux;
     }
 
     // VIDEOINFOHEADER2 carries the AMCONTROL_* flags (the field was renamed
@@ -196,7 +197,6 @@ HRESULT CFFmpegEncoder::CheckInputType(const CMediaType* mtIn)
           IsEqualGUID(*mtIn->Subtype(), MEDIASUBTYPE_ARGB32) ||
           IsEqualGUID(*mtIn->Subtype(), MEDIASUBTYPE_RGB565) ||
           IsEqualGUID(*mtIn->Subtype(), MEDIASUBTYPE_RGB555) ||
-          IsEqualGUID(*mtIn->Subtype(), MEDIASUBTYPE_RGB8) ||
           IsEqualGUID(*mtIn->Subtype(), kMmdRgb32))) {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
@@ -348,11 +348,21 @@ HRESULT CFFmpegEncoder::SetMediaType(PIN_DIRECTION direction, const CMediaType* 
             m_pixfmt = L"rgb565le"; m_bpp = 16;
         } else if (IsEqualGUID(m_inSubtype, MEDIASUBTYPE_RGB555)) {
             m_pixfmt = L"rgb555le"; m_bpp = 16;
-        } else if (IsEqualGUID(m_inSubtype, MEDIASUBTYPE_RGB8)) {
-            m_pixfmt = L"gray";   m_bpp = 8;
         } else {
+            // RGB8 is deliberately unsupported: it is a palettized format that
+            // carries its palette in bmiColors, and feeding the indices to
+            // ffmpeg as 'gray' produced garbage. Rejecting it lets DirectShow
+            // fall back to the 24/32-bit type the source also offers.
             return VFW_E_INVALIDMEDIATYPE;
         }
+        // Field reports for colour problems start here: this line pins down the
+        // exact subtype, depth and row order MMD negotiated.
+        AppendDebugLog(L"Input format: " + m_pixfmt +
+                       L" " + std::to_wstring(m_width) + L"x" +
+                       std::to_wstring(m_height) +
+                       L" bpp=" + std::to_wstring(m_bpp) +
+                       L" layout=" + (m_bottomUp ? L"bottom-up" : L"top-down") +
+                       L" subtype=" + SubtypeTag(m_inSubtype));
         // FFmpeg's 'bgra' rawvideo reader treats alpha as straight, but MMD
         // hands us premultiplied frames: the BGRA colors it writes are already
         // scaled by alpha. ARGB32 means premultiplied (BITMAPINFOHEADER has no
@@ -759,11 +769,13 @@ void CFFmpegEncoder::AppendCodecArgs(std::wstring& cmd,
                           codec.find(L"huffyuv") != std::wstring::npos ||
                           codec.find(L"ffvhuff") != std::wstring::npos;
 
-    if (bottomUp) {
-        cmd += qsv ? L" -vf vflip,format=nv12,hwupload=extra_hw_frames=64"
-                   : L" -vf vflip";
-    } else if (qsv) {
-        cmd += L" -vf format=nv12,hwupload=extra_hw_frames=64";
+    // Exactly one -vf per output: ffmpeg lets a later -vf replace an earlier
+    // one, so the flip, the colour conversion and the QSV upload have to be
+    // one chain.
+    const std::wstring vf = output_args::VideoFilterChain(bottomUp, lossless, qsv);
+    if (!vf.empty()) {
+        cmd += L" -vf ";
+        cmd += vf;
     }
     cmd += L" -c:v ";
     cmd += codec;
@@ -774,8 +786,8 @@ void CFFmpegEncoder::AppendCodecArgs(std::wstring& cmd,
     WCHAR numBuf[64];
     if (gpu) {
         if (m_bitrate > 0) {
-            cmd += rate_control::BuildArgs(codec, m_bitrate,
-                                           m_cbr, m_nvencCbrPadding);
+            cmd += rate_control::BuildArgs(codec, m_bitrate, m_cbr,
+                                           m_nvencCbrPadding, m_nvencLegacyCbr);
         } else if (qsv) {
             cmd += L" -global_quality 23";
         } else if (amf) {
@@ -784,14 +796,19 @@ void CFFmpegEncoder::AppendCodecArgs(std::wstring& cmd,
             cmd += L" -qp 23";
         }
     } else if (m_bitrate > 0) {
-        cmd += rate_control::BuildArgs(codec, m_bitrate,
-                                       m_cbr, m_nvencCbrPadding);
+        cmd += rate_control::BuildArgs(codec, m_bitrate, m_cbr,
+                                       m_nvencCbrPadding, m_nvencLegacyCbr);
     } else if (m_crf > 0 && !lossless) {
         swprintf_s(numBuf, L" -crf %d", m_crf);
         cmd += numBuf;
     }
     if (!lossless && !qsv) {
         cmd += L" -pix_fmt yuv420p";
+    }
+    // Anything that converts to YUV must describe the matrix it used. Lossless
+    // codecs keep RGB, so there is no matrix to declare there.
+    if (!lossless) {
+        cmd += output_args::ColorArgs();
     }
     if (!lossless && !gpu &&
         (codec.find(L"264") != std::wstring::npos ||
@@ -829,8 +846,13 @@ void CFFmpegEncoder::BuildCmdLine(std::wstring& cmd)
     if (!m_alphaFormat.empty() && !m_extraPath.empty()) {
         const bool vp9 = m_alphaFormat == L"webm_vp9" || m_alphaFormat == L"vp9";
         cmd += L" -map 0:v";
-        if (m_bottomUp) {
-            cmd += L" -vf vflip";
+        {
+            // Same colour contract as the opaque path: the YUV planes the
+            // editor will read must be BT.709 and must say so.
+            const std::wstring vf =
+                output_args::VideoFilterChain(m_bottomUp, false, false);
+            cmd += L" -vf ";
+            cmd += vf;
         }
         cmd += L" -c:v ";
         if (vp9) {
@@ -850,6 +872,7 @@ void CFFmpegEncoder::BuildCmdLine(std::wstring& cmd)
             // fixed high-quality CRF keeps previews and exports comparable.
             cmd += L" -crf 24";
         }
+        cmd += output_args::ColorArgs();
         if (!m_extra.empty()) {
             cmd += L" " + m_extra;
         }
@@ -872,10 +895,17 @@ void CFFmpegEncoder::BuildCmdLine(std::wstring& cmd)
         AppendCodecArgs(cmd, m_codec, m_preset, m_bottomUp);
         AppendQuoted(cmd, m_extraPath);
         cmd += L" -map 0:v";
-        if (m_bottomUp) {
-            cmd += L" -vf vflip";
+        {
+            // The MMD-side AVI is a second encode of the same frames, so it
+            // needs the same flip and the same colour contract.
+            const std::wstring vf =
+                output_args::VideoFilterChain(m_bottomUp, false, false);
+            cmd += L" -vf ";
+            cmd += vf;
         }
-        cmd += L" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0";
+        cmd += L" -c:v libx264 -preset ultrafast -pix_fmt yuv420p";
+        cmd += output_args::ColorArgs();
+        cmd += L" -bf 0";
         cmd += L" -f h264 pipe:1";
         return;
     }
@@ -892,7 +922,7 @@ void CFFmpegEncoder::BuildCmdLine(std::wstring& cmd)
 
     cmd += L" -map 0:v";
     AppendCodecArgs(cmd, m_aviCodec, m_preset, m_bottomUp);
-    if (UsesTeeMuxer(m_extraPath, containerFormat, m_outMux)) {
+    if (output_args::UsesTeeMuxer(m_extraPath, containerFormat, m_outMux)) {
         // The tee muxer re-parses the slave spec, so surrounding quotes would
         // become part of the file name. Escape the pipe at the muxer level
         // ('pipe\:1') and keep the container path unquoted; TeeEscape() handles
@@ -951,14 +981,19 @@ HRESULT CFFmpegEncoder::StartFFmpeg()
     }
 
     WCHAR tempDir[32768] = {};
-    std::wstring logPath;
+    std::wstring logDir;
     const DWORD tempLen = GetTempPathW(ARRAYSIZE(tempDir), tempDir);
     if (tempLen > 0 && tempLen < ARRAYSIZE(tempDir)) {
-        logPath.assign(tempDir, tempLen);
+        logDir.assign(tempDir, tempLen);
     }
-    logPath += L"MMDFfmpegEncoder";
-    CreateDirectoryW(logPath.c_str(), NULL);
-    logPath += L"\\ffmpeg_encoder_debug.log";
+    logDir += L"MMDFfmpegEncoder";
+    CreateDirectoryW(logDir.c_str(), NULL);
+
+    // Our own lines and ffmpeg's stderr go to separate files. Sharing one
+    // FILE_APPEND handle let the two writers corrupt each other and bury the
+    // command line under a block of NUL bytes, which is exactly what a colour
+    // report needs to see.
+    const std::wstring logPath = logDir + L"\\ffmpeg_encoder_debug.log";
     HANDLE hLog = CreateFileW(logPath.c_str(), FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE,
                               &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -986,13 +1021,21 @@ HRESULT CFFmpegEncoder::StartFFmpeg()
         }
     }
 
+    const std::wstring childLogPath = logDir + L"\\ffmpeg_encoder_ffmpeg.log";
+    HANDLE hErrLog = CreateFileW(childLogPath.c_str(), FILE_APPEND_DATA,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hErrLog == INVALID_HANDLE_VALUE) {
+        hErrLog = hLog;
+    }
+
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = hStdinRd;
     si.hStdOutput = hStdoutWr;
-    si.hStdError = hLog;
+    si.hStdError = hErrLog;
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
@@ -1003,6 +1046,9 @@ HRESULT CFFmpegEncoder::StartFFmpeg()
 
     CloseHandle(hStdinRd);
     CloseHandle(hStdoutWr);
+    if (hErrLog && hErrLog != hLog) {
+        CloseHandle(hErrLog);
+    }
     if (hLog) {
         CloseHandle(hLog);
     }
@@ -1031,6 +1077,7 @@ HRESULT CFFmpegEncoder::StartFFmpeg()
 void CFFmpegEncoder::SelectPortableCodec()
 {
     m_nvencCbrPadding = false;
+    m_nvencLegacyCbr = true;
     const bool hardware = m_codec.find(L"nvenc") != std::wstring::npos ||
                           m_codec.find(L"qsv") != std::wstring::npos ||
                           m_codec.find(L"amf") != std::wstring::npos;
@@ -1038,19 +1085,47 @@ void CFFmpegEncoder::SelectPortableCodec()
         return;
     }
 
+    // Builds the preflight command for the current codec settings. It is
+    // rebuilt, not patched, when a capability flag changes.
+    auto buildProbe = [this](std::wstring& out) {
+        out.clear();
+        AppendQuoted(out, m_ffmpegPath);
+        out += L" -hide_banner -loglevel error -nostdin";
+        if (m_codec.find(L"qsv") != std::wstring::npos) {
+            out += L" -init_hw_device qsv=hw -filter_hw_device hw";
+        }
+        out += L" -f lavfi -i color=black:s=160x120:r=30:d=0.1 -frames:v 1";
+        // Probe the exact hardware rate-control path used by the real render.
+        // A minimal '-c:v h264_nvenc' probe can pass while CBR/HRD options
+        // fail on an older driver, which used to leave MMD with a dead child
+        // process.
+        AppendCodecArgs(out, m_codec, m_preset, false);
+        out += L" -f null -";
+    };
+
     std::wstring probe;
-    AppendQuoted(probe, m_ffmpegPath);
-    probe += L" -hide_banner -loglevel error -nostdin";
-    if (m_codec.find(L"qsv") != std::wstring::npos) {
-        probe += L" -init_hw_device qsv=hw -filter_hw_device hw";
+    buildProbe(probe);
+    bool probed = RunCommand(probe, 20000);
+
+    if (!probed && m_nvenc && m_cbr) {
+        // FFmpeg 8 dropped NVENC's standalone '-cbr' flag and kept only
+        // '-cbr_padding'; FFmpeg 7 is the opposite. Retry once without the
+        // flag so one build serves both release lines instead of degrading a
+        // working NVENC CBR setup to CPU.
+        m_nvencLegacyCbr = false;
+        std::wstring retry;
+        buildProbe(retry);
+        if (RunCommand(retry, 20000)) {
+            probed = true;
+            probe = retry;
+            AppendDebugLog(L"NVENC legacy '-cbr' rejected; using '-rc cbr' "
+                           L"only: " + retry);
+        } else {
+            m_nvencLegacyCbr = true;
+        }
     }
-    probe += L" -f lavfi -i color=black:s=160x120:r=30:d=0.1 -frames:v 1";
-    // Probe the exact hardware rate-control path used by the real render.
-    // A minimal '-c:v h264_nvenc' probe can pass while CBR/HRD options fail
-    // on an older driver, which used to leave MMD with a dead child process.
-    AppendCodecArgs(probe, m_codec, m_preset, false);
-    probe += L" -f null -";
-    if (RunCommand(probe, 20000)) {
+
+    if (probed) {
         AppendDebugLog(L"Hardware encoder probe succeeded: " + probe);
         // FFmpeg 8+ can ask NVENC to insert filler NAL units. This is the
         // only way to keep a flat scene at the requested CBR bitrate. Probe
@@ -1060,11 +1135,7 @@ void CFFmpegEncoder::SelectPortableCodec()
             const bool oldPadding = m_nvencCbrPadding;
             m_nvencCbrPadding = true;
             std::wstring paddingProbe;
-            AppendQuoted(paddingProbe, m_ffmpegPath);
-            paddingProbe += L" -hide_banner -loglevel error -nostdin";
-            paddingProbe += L" -f lavfi -i color=black:s=160x120:r=30:d=0.1 -frames:v 1";
-            AppendCodecArgs(paddingProbe, m_codec, m_preset, false);
-            paddingProbe += L" -f null -";
+            buildProbe(paddingProbe);
             if (!RunCommand(paddingProbe, 20000)) {
                 m_nvencCbrPadding = oldPadding;
                 OutputDebugStringW(L"MMD FFmpeg Encoder: NVENC cbr_padding unsupported; using driver CBR without filler\n");
@@ -1090,6 +1161,7 @@ void CFFmpegEncoder::SelectPortableCodec()
     m_preset = L"veryfast";
     m_nvenc = m_qsv = m_amf = false;
     m_nvencCbrPadding = false;
+    m_nvencLegacyCbr = true;
     AppendDebugLog(L"Hardware encoder probe failed for " + oldCodec +
                    L"; falling back to " + m_codec + L". Probe: " + probe);
 }

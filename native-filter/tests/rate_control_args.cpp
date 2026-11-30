@@ -26,7 +26,7 @@ int main()
         rate_control::BuildArgs(L"libx264", bitrate, false, false);
     if (!Contains(x264Vbr, L"-b:v 8000000") ||
         !Contains(x264Vbr, L"-maxrate 12000000") ||
-        !Contains(x264Vbr, L"-bufsize 16000000") ||
+        !Contains(x264Vbr, L"-bufsize 8000000") ||
         Contains(x264Vbr, L"-minrate") || Contains(x264Vbr, L"-rc cbr")) {
         return Fail(L"x264 VBR bounds", x264Vbr);
     }
@@ -56,7 +56,7 @@ int main()
     const std::wstring x265Vbr =
         rate_control::BuildArgs(L"libx265", bitrate, false, false);
     if (!Contains(x265Vbr, L"vbv-maxrate=12000") ||
-        !Contains(x265Vbr, L"vbv-bufsize=16000")) {
+        !Contains(x265Vbr, L"vbv-bufsize=8000")) {
         return Fail(L"x265 VBR bounds", x265Vbr);
     }
 
@@ -83,6 +83,16 @@ int main()
         !Contains(nvencCbr, L"-cbr_padding 1") ||
         !Contains(nvencCbr, L"-maxrate 8000000")) {
         return Fail(L"NVENC CBR", nvencCbr);
+    }
+
+    // FFmpeg 8 removed the standalone '-cbr' flag: the same CBR setup must be
+    // expressible without it, or the unified build cannot drive NVENC there.
+    const std::wstring nvencCbrModern =
+        rate_control::BuildArgs(L"h264_nvenc", bitrate, true, false, false);
+    if (!Contains(nvencCbrModern, L"-rc cbr") ||
+        !Contains(nvencCbrModern, L"-strict_gop 1") ||
+        Contains(nvencCbrModern, L"-cbr 1")) {
+        return Fail(L"NVENC CBR without legacy -cbr", nvencCbrModern);
     }
 
     const std::wstring qsvCbr =

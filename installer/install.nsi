@@ -27,7 +27,7 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !define APP_NAME "$(PRODUCT_NAME)"
-!define APP_VERSION "1.2.4"
+!define APP_VERSION "1.2.5"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MMDFfmpegEncoder"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -46,11 +46,19 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "$(INSTALL_SECTION)" SecMain
-  ; FFMPEG_PATH may be left undefined when the release bundles no ffmpeg;
-  ; the filter then uses the path recorded in FFmpegEncoder.ini.
-  !if /FileExists "${FFMPEG_PATH}"
-  SetOutPath "$INSTDIR\bin"
-  File "${FFMPEG_PATH}"
+  ; A release installer must bundle ffmpeg: the filter falls back to the path
+  ; in FFmpegEncoder.ini, which points at $INSTDIR\bin\ffmpeg.exe. A mistyped
+  ; FFMPEG_PATH used to compile silently into an installer that could not
+  ; encode anything, so a missing file is a hard build error now. Developer
+  ; builds that intentionally ship no binary must pass -DNO_FFMPEG.
+  !ifdef NO_FFMPEG
+  !else
+    !if /FileExists "${FFMPEG_PATH}"
+      SetOutPath "$INSTDIR\bin"
+      File "${FFMPEG_PATH}"
+    !else
+      !error "ffmpeg not found at '${FFMPEG_PATH}'. Stage the build as bin\ffmpeg.exe or pass -DFFMPEG_PATH=... (use -DNO_FFMPEG for a bundle without it)."
+    !endif
   !endif
 
   SetOutPath "$INSTDIR"

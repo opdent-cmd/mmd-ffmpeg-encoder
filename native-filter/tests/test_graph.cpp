@@ -20,6 +20,34 @@ typedef HRESULT (STDMETHODCALLTYPE *PFN_MMDXSHOW_SET)(void*, void*, int, float);
 
 static FILE* g_dbg = NULL;
 static bool g_smart = false;
+static HMODULE g_module = NULL;
+
+// Loads the filter straight from the build output so the harness works without
+// regsvr32 (and without touching whatever build the machine has installed).
+static HRESULT LoadEncoderFromDll(const WCHAR* path, IBaseFilter** ppFilter)
+{
+    typedef HRESULT (STDAPICALLTYPE *PFN_DllGetClassObject)(REFCLSID, REFIID, void**);
+    *ppFilter = NULL;
+    g_module = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!g_module) {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    auto getClass = reinterpret_cast<PFN_DllGetClassObject>(
+        GetProcAddress(g_module, "DllGetClassObject"));
+    if (!getClass) {
+        return E_FAIL;
+    }
+    IClassFactory* factory = NULL;
+    HRESULT hr = getClass(CLSID_FFmpegEncoder, IID_IClassFactory,
+                          reinterpret_cast<void**>(&factory));
+    if (FAILED(hr) || !factory) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = factory->CreateInstance(NULL, IID_IBaseFilter,
+                                 reinterpret_cast<void**>(ppFilter));
+    factory->Release();
+    return hr;
+}
 
 static LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep)
 {
@@ -205,7 +233,12 @@ int wmain(int argc, wchar_t** argv)
     bool useMjpg = false, rawDirect = false, smart = false, diag = false;
     bool nosink = false, grabber = false, grabberDirect = false, xshow = false;
     bool sourceDirect = false;
+    const WCHAR* dllPath = NULL;
     for (int ai = 3; ai < argc; ai++) {
+        if (wcscmp(argv[ai], L"--dll") == 0 && ai + 1 < argc) {
+            dllPath = argv[++ai];
+            continue;
+        }
         if (wcscmp(argv[ai], L"--mjpg") == 0) useMjpg = true;
         if (wcscmp(argv[ai], L"--raw") == 0) rawDirect = true;
         if (wcscmp(argv[ai], L"--smart") == 0) smart = true;
@@ -337,10 +370,16 @@ int wmain(int argc, wchar_t** argv)
         }
     }
     if (!rawDirect) {
-        LOG(useMjpg ? L"CoCreateInstance(MJPEG Compressor)" : L"CoCreateInstance(FFmpegEncoder)");
-        hr = CoCreateInstance(useMjpg ? CLSID_MJPGCompressor : CLSID_FFmpegEncoder,
-                              NULL, CLSCTX_INPROC_SERVER,
-                              IID_IBaseFilter, (void**)&pEnc);
+        LOG(useMjpg ? L"CoCreateInstance(MJPEG Compressor)"
+                    : dllPath ? L"LoadLibrary(FFmpegEncoder dll)"
+                              : L"CoCreateInstance(FFmpegEncoder)");
+        hr = useMjpg
+                 ? CoCreateInstance(CLSID_MJPGCompressor, NULL, CLSCTX_INPROC_SERVER,
+                                    IID_IBaseFilter, (void**)&pEnc)
+                 : dllPath ? LoadEncoderFromDll(dllPath, &pEnc)
+                           : CoCreateInstance(CLSID_FFmpegEncoder, NULL,
+                                              CLSCTX_INPROC_SERVER, IID_IBaseFilter,
+                                              (void**)&pEnc);
         if (FAILED(hr)) {
             Fail(useMjpg ? L"CoCreateInstance(MJPEG)" : L"CoCreateInstance(FFmpegEncoder)", hr);
             goto done;
@@ -571,6 +610,8 @@ done:
     if (pMux) pMux->Release();
     if (pWr) pWr->Release();
     if (pGraph) pGraph->Release();
+    // Unload only after every interface from the DLL is released.
+    if (g_module) FreeLibrary(g_module);
     if (g_dbg) fclose(g_dbg);
     CoUninitialize();
     return SUCCEEDED(hr) ? 0 : 1;

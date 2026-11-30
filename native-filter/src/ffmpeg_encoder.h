@@ -86,6 +86,8 @@ private:
     bool    m_nvenc = false;
     // NVENC filler support varies across FFmpeg builds and installed drivers.
     bool    m_nvencCbrPadding = false;
+    // FFmpeg 7 has a standalone NVENC '-cbr' flag; FFmpeg 8+ rejects it.
+    bool    m_nvencLegacyCbr = true;
     bool    m_qsv = false;
     bool    m_amf = false;
 

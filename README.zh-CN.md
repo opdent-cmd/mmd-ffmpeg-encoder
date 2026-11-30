@@ -27,7 +27,7 @@ FFmpeg 编码器；启动预检失败时会回退到对应的 CPU 编码器。
 | 模式 | 当前行为 | 适用情况 |
 |---|---|---|
 | CRF | 以画质为优先，不指定目标码率；CRF 默认值为 18 | 不要求固定带宽或文件大小时使用 |
-| VBR | 输入值作为目标平均码率；峰值上限为目标值的 1.5 倍，VBV 缓冲为目标值的 2 倍 | 需要控制平均码率，同时允许复杂画面使用更多码率 |
+| VBR | 输入值作为目标平均码率；峰值上限为目标值的 1.5 倍，VBV 缓冲为 1 秒（等于目标值） | 需要控制平均码率，同时允许复杂画面使用更多码率 |
 | CBR | 目标、最小和最大码率设为相同值，VBV 缓冲为目标值的 2 倍；可用时启用编码器的 HRD/filler 控制 | 需要较稳定的传输码率或交付码率 |
 
 VBR/CBR 的具体执行由编码器决定：NVENC 使用显式 rate-control 模式，AMF 的 VBR
@@ -37,8 +37,24 @@ VBV；H.264 使用 filler NAL，HEVC 使用 x265 的 HRD/strict-CBR 选项。不
 或最终文件都精确等于输入值。最终文件的总码率还包含音频和封装开销。
 
 如果目标是限制带宽峰值，选 VBR；如果目标是压低文件体积，优先调整 VBR 目标值，
-不要把 CBR 当作文件大小限制。透明输出使用独立的 CPU 编码路径，不应用此处的
-VBR/CBR 设置。
+不要把 CBR 当作文件大小限制。VBR 的目标是整段视频的平均值：几秒钟的短片在
+1 秒 VBV 内仍可能均值偏高，要严格贴近设定值请选 CBR。透明输出使用独立的 CPU
+编码路径，不应用此处的 VBR/CBR 设置。
+
+## 色彩
+
+MMD 交给滤镜的是 sRGB 帧，而 H.264/HEVC 只能存 YUV。滤镜统一用 **BT.709**
+做 RGB→YUV 转换（`scale=out_color_matrix=bt709:out_range=tv`），并把转换结果
+写进码流（`setparams` 与 `-colorspace` 等参数）。这样播放器、剪辑软件和
+DirectShow 下游都不需要猜色彩矩阵。
+
+早先的版本没有声明色彩，FFmpeg 会退回 BT.601 默认值，且码流里没有 VUI/colr
+描述，凡是按 BT.709 解释 HD 视频的软件（Premiere、After Effects、DaVinci
+Resolve、Windows 播放器、浏览器）都会看到偏色：灰度不变，但饱和色最大偏移约
+19 级，肤色 2~3 级，表现为「轻微色差」。
+
+无损编码器（FFV1 / Ut Video / HuffYUV）保持 RGB 直存，不做矩阵转换。8 位索引色
+（RGB8）不再接受：它自带调色板，当灰度解释会得到错误颜色。
 
 ## 透明输出
 
@@ -47,7 +63,8 @@ MMD 交给滤镜的 32 位帧是预乘 alpha（颜色已乘过 alpha），而 FF
 预乘颜色除以 alpha，所以半透明区域的成片颜色与 MMD 预览一致；完全不透明的
 像素不受影响。若下游连接声明了 Straight Alpha（VIDEOINFOHEADER2 的
 `AMCONTROL_STRAIGHT_ALPHA` 标志），滤镜会跳过该转换。判定结果记录在
-`%TEMP%\MMDFfmpegEncoder\ffmpeg_encoder_debug.log` 的 `Input alpha:` 行。
+`%TEMP%\MMDFfmpegEncoder\ffmpeg_encoder_debug.log` 的 `Input alpha:` 与
+`Input format:` 行（后者给出实际协商到的子类型、位深和行序，排查色差先看它）。
 
 | 选项 | 编码参数 | 说明 |
 |---|---|---|
@@ -64,29 +81,33 @@ MMD 交给滤镜的 32 位帧是预乘 alpha（颜色已乘过 alpha），而 FF
 
 ## 编码器与输出
 
-仓库按 FFmpeg 大版本维护两个发行分支：`main` 使用 FFmpeg 9，面向当前硬件；
-`ffmpeg-7` 使用 FFmpeg 7.1，供仍依赖旧 NVENC/QSV/AMF 支持的设备使用。两者的
-滤镜、配置工具和 VBR/CBR 修复保持一致，但硬件编码参数按各自 FFmpeg 版本分别维护，
-不要把一个分支的 FFmpeg 参数直接移植到另一个分支。FFmpeg 7.1 的 NVENC CBR
-需要 `-cbr 1`；FFmpeg 9 已移除此选项，继续传入会导致硬件预检失败并回退到 CPU。
-两个分支分别维护该参数，修复旧版 CBR 的同时避免新版使用不兼容参数。
+1.2.5 起滤镜、配置工具与安装脚本由同一份代码编译，发布时打出两个安装包：一个
+随包 FFmpeg 9（面向当前硬件），一个随包 FFmpeg 7.1（供仍依赖旧 NVENC/QSV/AMF
+支持的设备使用）。两条发行线之间的硬件参数差异改为运行时探测：FFmpeg 7.1 的
+NVENC CBR 需要 `-cbr 1`，FFmpeg 9 已移除该选项、只保留 `-cbr_padding`。滤镜在
+硬件预检时先按 `-cbr 1` 试跑，被拒绝就自动去掉该参数重试，因此同一个二进制在
+两个 FFmpeg 版本上都不会因参数不兼容而回退到 CPU。
 
 - 视频编码：H.264、HEVC、AV1；可选 CPU、NVIDIA NVENC、Intel QSV 或 AMD AMF。
 - 输出容器：MP4、MKV，或只保留 MMD AVI。
 - Alpha 输出：WebM/VP9、MOV/ProRes 4444、MKV/FFV1。透明模式固定走 CPU 编码。
 - 配置工具会探测 FFmpeg 编码器和 Windows GPU 适配器；探测结果不代表每种编码模式
   都能在当前驱动上启动，实际参数仍会在渲染前预检。
-- `main` 安装包使用 gyan.dev 静态 GPL essentials FFmpeg
-  `2026-10-19-git-2344518cc5`（FFmpeg 9）；兼容旧硬件的 FFmpeg 7.1 安装包从
-  `ffmpeg-7` 分支单独构建。下载时根据显卡代际选择 FFmpeg 9 或 FFmpeg 7 安装包。
+- 两个安装包都使用 gyan.dev 静态 GPL essentials 构建：
+  `MMDFfmpegEncoder-Setup-FFmpeg9.exe` 随包 FFmpeg `2026-10-19-git-2344518cc5`，
+  `MMDFfmpegEncoder-Setup-FFmpeg7.exe` 随包 FFmpeg `7.1`。下载时根据显卡代际
+  选择对应安装包。
 
 ## 故障诊断
 
-FFmpeg 进程日志位于：
+日志位于：
 
 ```text
-%TEMP%\MMDFfmpegEncoder\ffmpeg_encoder_debug.log
+%TEMP%\MMDFfmpegEncoder\ffmpeg_encoder_debug.log   滤镜自身的记录与实际 ffmpeg 命令行
+%TEMP%\MMDFfmpegEncoder\ffmpeg_encoder_ffmpeg.log  ffmpeg 进程的 stderr
 ```
+
+两者分开写，是因为共用同一个追加句柄时子进程的输出会覆盖滤镜写的命令行。
 
 报告问题时请附上日志、Windows 版本、所选编码器/码率模式/码率，以及可复现步骤。
 如果成片开头缺少数秒画面，请临时在安装目录的 `FFmpegEncoder.ini` 中设置：
@@ -111,6 +132,7 @@ SDK、NSIS 3.x，以及一份 FFmpeg 构建。发行时只出一个安装包，�
 native-filter\build.cmd
 native-filter\build\rate_control_args.exe
 native-filter\build\alpha_color.exe
+native-filter\build\color_args.exe
 native-filter\build\abi_smoke.exe native-filter\build\FFmpegVideoEncoder.dll
 cargo test -p ffmpeg_encoder
 cargo build --release -p mmd_encoder_config

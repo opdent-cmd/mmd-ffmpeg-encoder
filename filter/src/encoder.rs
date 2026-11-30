@@ -287,6 +287,48 @@ fn alpha_output_args(mode: AlphaMode, cfg: &Config, a: &mut Vec<String>) {
 /// Build the encoder-side options (filters, codec, preset, quality). Shared
 /// by the real pipeline and the startup probe so the probe sees exactly the
 /// same arguments the encoder will get.
+/// RGB -> YUV conversion plus the colour description that goes with it.
+/// MMD hands us sRGB frames; ffmpeg's swscale default is BT.601 and the
+/// encoded stream carried no colour description at all, so BT.709 consumers
+/// (Premiere, Resolve, Windows, browsers) showed a hue shift on saturated
+/// colours. 'scale' does the conversion, 'setparams' stamps the values onto
+/// the frames so the encoder actually writes them into the bitstream.
+const COLOR_FILTER: &str = "scale=out_color_matrix=bt709:out_range=tv,\
+setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// One -vf chain per output: a second -vf would replace the first and drop the
+/// flip with it.
+fn video_filter_chain(bottom_up: bool, lossless: bool, qsv: bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if bottom_up {
+        parts.push("vflip");
+    }
+    // Lossless codecs keep RGB: forcing a matrix here would introduce the
+    // conversion the user avoided by choosing a lossless codec.
+    if !lossless {
+        parts.push(COLOR_FILTER);
+    }
+    if qsv {
+        parts.push("format=nv12,hwupload=extra_hw_frames=64");
+    }
+    parts.join(",")
+}
+
+fn push_color_args(a: &mut Vec<String>) {
+    for value in [
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    ] {
+        a.push(value.into());
+    }
+}
+
 fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
     let nvenc = cfg.codec.contains("nvenc");
     let qsv = cfg.codec.contains("qsv");
@@ -299,14 +341,10 @@ fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
 
     if fmt.bottom_up {
         a.push("-vf".into());
-        a.push(if qsv {
-            "vflip,format=nv12,hwupload=extra_hw_frames=64".into()
-        } else {
-            "vflip".into()
-        });
-    } else if qsv {
+        a.push(video_filter_chain(true, lossless, qsv));
+    } else if !lossless || qsv {
         a.push("-vf".into());
-        a.push("format=nv12,hwupload=extra_hw_frames=64".into());
+        a.push(video_filter_chain(false, lossless, qsv));
     }
     a.push("-c:v".into());
     a.push(cfg.codec.clone());
@@ -320,7 +358,15 @@ fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
     }
     let have_bitrate = cfg.bitrate > 0;
     let cbr = cfg.rate_mode.eq_ignore_ascii_case("cbr") && have_bitrate;
-    let bufsize = cfg.bitrate.saturating_mul(2);
+    // One second of video for VBR. A two-second VBV lets a short MMD clip run
+    // at maxrate for most of its length, which is what users measured as "the
+    // bitrate is above the value I set". CBR keeps the wider buffer because
+    // the HRD/filler path needs the headroom.
+    let bufsize = if cbr {
+        cfg.bitrate.saturating_mul(2)
+    } else {
+        cfg.bitrate
+    };
     let maxrate = if cbr {
         cfg.bitrate
     } else {
@@ -353,18 +399,16 @@ fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
                 a.push("-minrate".into());
                 a.push(cfg.bitrate.to_string());
                 if nvenc {
-                    // Strict GOP keeps the controller stable. Newer FFmpeg
-                    // builds additionally expose cbr_padding, which inserts
-                    // filler NAL units on flat scenes and is required for a
-                    // true constant transport bitrate. Older builds simply
-                    // omit it because they reject the option.
-                    a.push("-cbr".into());
-                    a.push("1".into());
-                    a.push("-strict_gop".into());
-                    a.push("1".into());
-                    if nvenc_cbr_padding_supported(cfg) {
-                        a.push("-cbr_padding".into());
-                        a.push("1".into());
+                    // Strict GOP keeps the controller stable. FFmpeg 7 needs
+                    // the standalone '-cbr' flag; FFmpeg 8 removed it and only
+                    // keeps '-cbr_padding'. Both are probed from the encoder
+                    // help so one build drives either release line.
+                    let flags = nvenc_cbr_flags(
+                        nvenc_option_supported(cfg, "-cbr"),
+                        nvenc_cbr_padding_supported(cfg),
+                    );
+                    for flag in flags {
+                        a.push(flag.into());
                     }
                 } else if amf {
                     // AMF exposes HRD and filler controls separately.
@@ -439,6 +483,9 @@ fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
         a.push("-pix_fmt".into());
         a.push("yuv420p".into());
     }
+    if !lossless {
+        push_color_args(a);
+    }
     if !lossless && !nvenc && (cfg.codec.contains("264") || cfg.codec.contains("265")) {
         a.push("-bf".into());
         a.push("0".into());
@@ -449,8 +496,17 @@ fn build_codec_args(cfg: &Config, fmt: &FormatInfo, a: &mut Vec<String>) {
 }
 
 fn nvenc_cbr_padding_supported(cfg: &Config) -> bool {
+    nvenc_option_supported(cfg, "-cbr_padding")
+}
+
+/// True when `ffmpeg -h encoder=<codec>` lists `option` as a standalone flag.
+///
+/// The encoder help is parsed by option name rather than by substring on
+/// purpose: `-cbr_padding` contains `-cbr`, so a naive search reports the
+/// legacy FFmpeg 7 flag on FFmpeg 9 builds that only have the new one.
+fn nvenc_option_supported(cfg: &Config, option: &str) -> bool {
     static CACHE: std::sync::OnceLock<Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
-    let key = format!("{}|{}", cfg.ffmpeg_path, cfg.codec);
+    let key = format!("{}|{}|{}", cfg.ffmpeg_path, cfg.codec, option);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(value) = cache.lock().unwrap().get(&key).copied() {
         return value;
@@ -469,15 +525,42 @@ fn nvenc_cbr_padding_supported(cfg: &Config) -> bool {
         .map(|o| {
             let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&o.stderr));
-            o.status.success() && text.contains("cbr_padding")
+            o.status.success() && help_lists_option(&text, option)
         })
         .unwrap_or(false);
     cache.lock().unwrap().insert(key, result);
     crate::state::debug_log(&format!(
-        "NVENC cbr_padding capability for {}: {}",
-        encoder, result
+        "NVENC {} capability for {}: {}",
+        option, encoder, result
     ));
     result
+}
+
+/// Matches a whole option name in `ffmpeg -h` output, so `-cbr` does not match
+/// the `-cbr_padding` line.
+fn help_lists_option(text: &str, option: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim_start().strip_prefix(option).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())
+        })
+    })
+}
+
+/// NVENC CBR flags for a probed FFmpeg build. Split out from `build_args` so
+/// both release lines are covered by deterministic tests.
+fn nvenc_cbr_flags(legacy_cbr: bool, padding: bool) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if legacy_cbr {
+        flags.push("-cbr");
+        flags.push("1");
+    }
+    flags.push("-strict_gop");
+    flags.push("1");
+    if padding {
+        flags.push("-cbr_padding");
+        flags.push("1");
+    }
+    flags
 }
 
 /// CPU fallback config for when a GPU encoder is unavailable.
@@ -552,10 +635,8 @@ pub fn build_args(cfg: &Config, fmt: &FormatInfo) -> Vec<String> {
     ]);
     if let Some(mode) = alpha {
         // Transparent final file (WebM/MOV/MKV with alpha) ...
-        if fmt.bottom_up {
-            a.push("-vf".into());
-            a.push("vflip".into());
-        }
+        a.push("-vf".into());
+        a.push(video_filter_chain(fmt.bottom_up, false, false));
         a.push("-map".into());
         a.push("0:v".into());
         alpha_output_args(mode, cfg, &mut a);
@@ -566,18 +647,14 @@ pub fn build_args(cfg: &Config, fmt: &FormatInfo) -> Vec<String> {
         });
         // ... plus an H.264 elementary stream on stdout for the DirectShow
         // AVI Mux (the temporary AVI is deleted after rendering).
-        if fmt.bottom_up {
-            a.push("-vf".into());
-            a.push("vflip".into());
-        }
+        a.push("-vf".into());
+        a.push(video_filter_chain(fmt.bottom_up, false, false));
         a.push("-map".into());
         a.push("0:v".into());
-        a.push("-c:v".into());
-        a.push("libx264".into());
-        a.push("-preset".into());
-        a.push("ultrafast".into());
-        a.push("-pix_fmt".into());
-        a.push("yuv420p".into());
+        for arg in ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"] {
+            a.push(arg.into());
+        }
+        push_color_args(&mut a);
         a.push("-f".into());
         a.push("h264".into());
         a.push("pipe:1".into());
@@ -593,18 +670,14 @@ pub fn build_args(cfg: &Config, fmt: &FormatInfo) -> Vec<String> {
                 // write the container directly and produce the AVI-side
                 // elementary stream as a second output.
                 a.push(cfg.container_path.clone());
-                if fmt.bottom_up {
-                    a.push("-vf".into());
-                    a.push("vflip".into());
-                }
+                a.push("-vf".into());
+                a.push(video_filter_chain(fmt.bottom_up, false, false));
                 a.push("-map".into());
                 a.push("0:v".into());
-                a.push("-c:v".into());
-                a.push("libx264".into());
-                a.push("-preset".into());
-                a.push("ultrafast".into());
-                a.push("-pix_fmt".into());
-                a.push("yuv420p".into());
+                for arg in ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"] {
+                    a.push(arg.into());
+                }
+                push_color_args(&mut a);
                 a.push("-f".into());
                 a.push("h264".into());
                 a.push("pipe:1".into());
@@ -1074,6 +1147,84 @@ mod tests {
     }
 
     #[test]
+    fn every_yuv_output_declares_bt709() {
+        // The stream used to be BT.601 with no colour description, which is the
+        // "slight colour difference" users saw in BT.709-consuming editors.
+        for (codec, container) in [
+            ("libx264", "mp4"),
+            ("libx265", "mkv"),
+            ("h264_nvenc", "mp4"),
+        ] {
+            let mut c = test_cfg();
+            c.codec = codec.to_string();
+            c.container = container.to_string();
+            c.container_path = format!("C:/out.{}", container);
+            let joined = build_args(&c, &test_fmt()).join(" ");
+            assert!(
+                joined.contains("out_color_matrix=bt709"),
+                "{codec}/{container} must convert with BT.709: {joined}"
+            );
+            assert!(
+                joined.contains("setparams=color_primaries=bt709")
+                    && joined.contains("color_trc=bt709")
+                    && joined.contains("colorspace=bt709")
+                    && joined.contains("range=tv"),
+                "{codec}/{container} must describe its colour: {joined}"
+            );
+            assert!(
+                joined.contains("-color_range tv"),
+                "{codec}/{container} must tag the codec context: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn lossless_keeps_rgb_and_the_flip() {
+        // Forcing a YUV matrix on a lossless export would add the very
+        // conversion the user avoided.
+        let mut c = test_cfg();
+        c.codec = "ffv1".to_string();
+        c.container = "mkv".to_string();
+        c.container_path = "C:/out.mkv".to_string();
+        let fmt = FormatInfo {
+            bottom_up: true,
+            ..test_fmt()
+        };
+        let args = build_args(&c, &fmt);
+        let joined = args.join(" ");
+        // Only the first output (the lossless container) must stay RGB; the
+        // second output is the H.264 AVI stream, which converts by definition.
+        let cut = joined.find("C:/out.mkv").expect("container path in args");
+        let lossless_part = &joined[..cut];
+        assert!(
+            !lossless_part.contains("out_color_matrix"),
+            "lossless must not convert: {joined}"
+        );
+        assert!(
+            lossless_part.contains("-vf vflip"),
+            "lossless still needs the flip: {joined}"
+        );
+        let avi_part = &joined[cut..];
+        assert!(
+            avi_part.contains("out_color_matrix=bt709") && avi_part.contains("-color_range tv"),
+            "the AVI-side stream still converts and is tagged: {joined}"
+        );
+    }
+
+    #[test]
+    fn mp4_selects_the_tee_muxer() {
+        // Selecting MP4 must actually produce an MP4 in addition to the
+        // MMD-side elementary stream.
+        let mut c = test_cfg();
+        c.container = "mp4".to_string();
+        c.container_path = "C:/out.mp4".to_string();
+        let joined = build_args(&c, &test_fmt()).join(" ");
+        assert!(joined.contains("-f tee"), "mp4 needs tee: {joined}");
+        assert!(joined.contains("[f=mp4"), "mp4 slave: {joined}");
+        assert!(joined.contains("pipe\\:1"), "AVI slave: {joined}");
+    }
+
+    #[test]
     fn vbr_nvenc_uses_bounded_peak_rate() {
         let mut c = test_cfg();
         c.codec = "h264_nvenc".to_string();
@@ -1085,7 +1236,7 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("-b:v 8000000"), "args: {}", joined);
         assert!(joined.contains("-maxrate 12000000"), "args: {}", joined);
-        assert!(joined.contains("-bufsize 16000000"), "args: {}", joined);
+        assert!(joined.contains("-bufsize 8000000"), "args: {}", joined);
         assert!(joined.contains("-rc vbr"), "NVENC VBR mode: {}", joined);
         assert!(!joined.contains("-rc cbr"), "no CBR rc: {}", joined);
         assert!(!joined.contains("-cbr 1"), "VBR must not enable CBR: {}", joined);
@@ -1116,7 +1267,7 @@ mod tests {
         gpu.bitrate = 8_000_000;
         let args = build_args(&gpu, &test_fmt()).join(" ");
         assert!(args.contains("-rc cbr"), "NVENC CBR: {}", args);
-        assert!(args.contains("-cbr 1"), "FFmpeg 7 legacy CBR option: {}", args);
+        assert!(args.contains("-strict_gop 1"), "NVENC strict GOP: {}", args);
         assert!(args.contains("-minrate 8000000"), "minrate: {}", args);
         assert!(args.contains("-maxrate 8000000"), "maxrate: {}", args);
         assert!(args.contains("-bufsize 16000000"), "bufsize: {}", args);
@@ -1243,6 +1394,33 @@ mod tests {
         let (fourcc, mux) = pick_fourcc_mux(&c.codec, &c.alpha_format);
         assert_eq!(mux, "h264");
         assert_ne!(fourcc, 0);
+    }
+
+    #[test]
+    fn nvenc_cbr_flags_cover_both_release_lines() {
+        // FFmpeg 7: standalone -cbr, no padding option.
+        assert_eq!(
+            nvenc_cbr_flags(true, false),
+            vec!["-cbr", "1", "-strict_gop", "1"]
+        );
+        // FFmpeg 8+: -cbr is gone, padding may be available.
+        assert_eq!(
+            nvenc_cbr_flags(false, true),
+            vec!["-strict_gop", "1", "-cbr_padding", "1"]
+        );
+    }
+
+    #[test]
+    fn help_option_match_is_whole_name() {
+        // FFmpeg 7 help lines.
+        let ff7 = "  -cbr               <boolean>    E..V....... Use cbr encoding mode\n";
+        assert!(help_lists_option(ff7, "-cbr"));
+        assert!(!help_lists_option(ff7, "-cbr_padding"));
+
+        // FFmpeg 9 only has the padding flag; '-cbr' must not match it.
+        let ff9 = "  -cbr_padding       <boolean>    E..V....... Pad the bitstream\n";
+        assert!(help_lists_option(ff9, "-cbr_padding"));
+        assert!(!help_lists_option(ff9, "-cbr"));
     }
 
     #[test]

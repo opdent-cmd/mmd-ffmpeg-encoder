@@ -73,9 +73,16 @@ cl /nologo /O2 /MT /W4 /EHsc /std:c++17 /permissive- /utf-8 ^
   "%ROOT%tests\alpha_color.cpp" /Fe:"%BUILD%\alpha_color.exe"
 if errorlevel 1 exit /b 1
 
+echo Building output colour/tee argument tests...
+cl /nologo /O2 /MT /W4 /EHsc /std:c++17 /permissive- /utf-8 ^
+  /I"%SRC%" /Fo"%BUILD%\obj\color_args.obj" ^
+  "%ROOT%tests\color_args.cpp" /Fe:"%BUILD%\color_args.exe"
+if errorlevel 1 exit /b 1
+
 echo Built %BUILD%\FFmpegVideoEncoder.dll
 echo Built %BUILD%\abi_smoke.exe
 echo Built %BUILD%\test_graph.exe
 echo Built %BUILD%\rate_control_args.exe
 echo Built %BUILD%\alpha_color.exe
+echo Built %BUILD%\color_args.exe
 endlocal
